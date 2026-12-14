@@ -603,7 +603,7 @@ label.adm-sec{display:inline-flex;align-items:center}
         '<button class="btn btn-ghost btn-sm" style="margin-top:8px;" data-add-ligne="'+c.id+'">+ Ajouter une ligne</button>'+
       '</div>';
     }).join('');
-    return statut + carteHisto() + backupSection+'<div class="card"><h2>Structure des cellules</h2><p class="sub">Configure les cellules, leurs lignes et la capacité de chaque ligne (en nombre de palox). Une cellule ou ligne contenant encore du stock ne peut pas être supprimée.</p>'+
+    return statut + carteHisto() + carteStockDate() + backupSection+'<div class="card"><h2>Structure des cellules</h2><p class="sub">Configure les cellules, leurs lignes et la capacité de chaque ligne (en nombre de palox). Une cellule ou ligne contenant encore du stock ne peut pas être supprimée.</p>'+
       blocks+
       '<button class="btn btn-copper" id="addCellule" style="margin-top:6px;">+ Nouvelle cellule</button></div>' +
       viewProduitsAdmin(state) + viewCalibresAdmin(state);
@@ -679,6 +679,7 @@ label.adm-sec{display:inline-flex;align-items:center}
     if (imp) imp.addEventListener('change', (ev)=>{ if(ev.target.files && ev.target.files[0]) importBackup(ev.target.files[0]); ev.target.value = ''; });
     const exp = document.getElementById('exportBackupBtn'); if (exp) exp.addEventListener('click', exportBackup);
     const th = document.getElementById('admTransHisto'); if (th) th.addEventListener('click', transfererHistorique);
+    bindStockDate(v);
     if (!planDoc.exists) return;
     q('[data-cellule-nom]').forEach(inp=>{
       inp.addEventListener('change', ()=>{
@@ -1189,6 +1190,130 @@ label.adm-sec{display:inline-flex;align-items:center}
       archives = sa.docs.map(function(d){ return Object.assign({ id: d.id }, d.data()); }).sort(function(a, b){ return a.creeLe < b.creeLe ? 1 : -1; });
     }catch(e){ archives = []; archErr = (archErr ? archErr + ' ' : '') + 'Lecture des archives impossible : ' + errTxt(e); }
     if (A.tab === 'arch') draw();
+  }
+  // ---------- Stock à une date passée (reconstitution à partir de l'historique) ----------
+  // Lecture seule : on part des palox actuels et on défait, du plus récent au plus ancien, les mouvements
+  // datés après la date choisie (entrée retirée, sortie remise, déplacement inversé). Rien n'est écrit.
+  // Les modifications de palox n'enregistrent pas les valeurs d'avant : elles sont seulement signalées.
+  var stockDate = { date: '', enCours: false, res: null, err: '' };
+  function jourIso(d){ return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  function frJour(j){ var p = String(j || '').split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : String(j || ''); }
+  function kg(n){ return n == null ? '' : (Math.round(n * 10) / 10).toLocaleString('fr-FR'); }
+  function poidsPalox(p){
+    var a = p.poids == null || p.poids === '' ? null : Number(p.poids), b = p.poidsLot2 == null || p.poidsLot2 === '' ? null : Number(p.poidsLot2);
+    if (!isFinite(a)) a = null; if (!isFinite(b)) b = null;
+    return a == null && b == null ? null : (a || 0) + (b || 0);
+  }
+  async function reconstituerStock(date){
+    var st = planDoc.vue;
+    var nomCase = {}, ordre = {}, nonAchetee = {}, k = 0;
+    st.cellules.forEach(function(c){ (c.lignes || []).forEach(function(l){ var lab = c.nom + ' — ' + l.nom; nomCase[c.id + '|' + l.id] = lab; ordre[lab] = k++; nonAchetee[lab] = !!c.nonAchetee; }); });
+    var palox = st.lots.map(function(p){ return { label: nomCase[p.celluleId + '|' + p.ligneId] || '?', produit: p.produit || '', lot: p.lot || '', lot2: p.lot2 || '',
+      calibre: p.calibre || '', traitement: !!p.traitement, poids: poidsPalox(p), dateEntree: p.dateEntree || '', remis: '', deplace: '' }; });
+    var snap = await HIST.where('date', '>', date).get();
+    var vus = new Set(), lignes = snap.docs.map(function(d){ var x = d.data(); vus.add(d.id); return Object.assign({ _ms: x.creeLe && x.creeLe.toMillis ? x.creeLe.toMillis() : 0 }, x); });
+    (st.transactions || []).forEach(function(t, i){ if (String(t.date || '') > date && !vus.has(String(t.id || ''))) lignes.push(Object.assign({ _ms: 9e15 - i }, t)); });
+    // Du plus récent au plus ancien : par date, puis par heure d'enregistrement
+    lignes.sort(function(a, b){ return a.date < b.date ? 1 : a.date > b.date ? -1 : (b._ms || 0) - (a._ms || 0); });
+    var notes = [], nb = { entree: 0, sortie: 0, deplacement: 0, modification: 0 };
+    var prendre = function(label, t, n, preferDate){
+      var c = palox.filter(function(p){ return p.label === label && p.produit === (t.produit || '') && p.lot === (t.lot || ''); });
+      if (preferDate) c.sort(function(a, b){ return (b.dateEntree === preferDate) - (a.dateEntree === preferDate); });
+      return c.slice(0, n);
+    };
+    var quoi = function(t){ return (t.produit || '?') + (t.lot ? ' lot ' + t.lot : ''); };
+    lignes.forEach(function(t){
+      var n = Math.max(1, Math.round(Number(t.quantite) || 0)), q, pris;
+      if (t.type === 'entree'){
+        pris = prendre(t.label, t, n, t.date);
+        pris.forEach(function(p){ palox.splice(palox.indexOf(p), 1); });
+        nb.entree++;
+        if (pris.length < n) notes.push('Entrée du ' + frJour(t.date) + ' (' + quoi(t) + ', ' + t.label + ') : ' + (n - pris.length) + ' palox sur ' + n + ' introuvables dans le stock reconstitué (déjà sortis ou modifiés depuis).');
+      } else if (t.type === 'sortie'){
+        // Calibre et traitement : repris d'un autre palox du même produit et du même lot, s'ils sont uniques
+        var meme = palox.filter(function(p){ return p.produit === (t.produit || '') && p.lot === (t.lot || ''); });
+        var cal = Array.from(new Set(meme.map(function(p){ return p.calibre; }))), trt = Array.from(new Set(meme.map(function(p){ return p.traitement; })));
+        for (q = 0; q < n; q++) palox.push({ label: t.label || '?', produit: t.produit || '', lot: t.lot || '', lot2: '', calibre: cal.length === 1 ? cal[0] : '',
+          traitement: trt.length === 1 ? trt[0] : null, poids: t.poids != null && isFinite(Number(t.poids)) ? Number(t.poids) / n : null, dateEntree: '', remis: t.date, deplace: '' });
+        nb.sortie++;
+        if (!(t.label in ordre)) notes.push('Sortie du ' + frJour(t.date) + ' (' + quoi(t) + ') : l\'emplacement « ' + (t.label || '?') + ' » n\'existe plus dans le plan.');
+      } else if (t.type === 'deplacement'){
+        pris = prendre(t.toLabel, t, n);
+        pris.forEach(function(p){ p.label = t.fromLabel || '?'; p.deplace = t.date; });
+        nb.deplacement++;
+        if (pris.length < n) notes.push('Déplacement du ' + frJour(t.date) + ' (' + quoi(t) + ', ' + t.fromLabel + ' → ' + t.toLabel + ') : ' + (n - pris.length) + ' palox sur ' + n + ' introuvables à l\'arrivée.');
+      } else if (t.type === 'modification'){
+        nb.modification++;
+        notes.push('Modification du ' + frJour(t.date) + ' (' + n + ' palox, ' + quoi(t) + ', ' + t.label + ') : les valeurs d\'avant ne sont pas enregistrées, le stock affiché garde les valeurs modifiées.');
+      }
+    });
+    // Regroupement par emplacement, produit, lot et calibre
+    var g = {};
+    palox.forEach(function(p){
+      var cle = [p.label, p.produit, p.lot + (p.lot2 ? ' + ' + p.lot2 : ''), p.calibre, p.traitement].join('|');
+      var x = g[cle] || (g[cle] = { label: p.label, produit: p.produit, lot: p.lot + (p.lot2 ? ' + ' + p.lot2 : ''), calibre: p.calibre, traitement: p.traitement, palox: 0, poids: null, remis: 0, deplaces: 0 });
+      x.palox++; if (p.poids != null) x.poids = (x.poids || 0) + p.poids; if (p.remis) x.remis++; if (p.deplace) x.deplaces++;
+    });
+    var lignesStock = Object.keys(g).map(function(c){ return g[c]; }).sort(function(a, b){
+      var oa = a.label in ordre ? ordre[a.label] : 1e9, ob = b.label in ordre ? ordre[b.label] : 1e9;
+      return oa - ob || a.label.localeCompare(b.label, 'fr') || a.produit.localeCompare(b.produit, 'fr') || a.lot.localeCompare(b.lot, 'fr'); });
+    var parProduit = {};
+    lignesStock.forEach(function(x){ if (nonAchetee[x.label]) return; var y = parProduit[x.produit] || (parProduit[x.produit] = { palox: 0, poids: 0 }); y.palox += x.palox; y.poids += x.poids || 0; });
+    return { date: date, lignes: lignesStock, parProduit: parProduit, notes: notes, nb: nb, nonAchetee: nonAchetee,
+      totalPalox: palox.length, totalPoids: palox.reduce(function(s, p){ return s + (p.poids || 0); }, 0), paloxAujourdhui: st.lots.length, nbMouvements: lignes.length };
+  }
+  function carteStockDate(){
+    var hier = new Date(); hier.setDate(hier.getDate() - 1);
+    var r = stockDate.res, h = '<div class="card" id="admStockDate"><h2>Stock à une date passée</h2>' +
+      '<p class="sub">Pour retrouver le stock d\'un jour passé (un inventaire dont le récapitulatif n\'a pas été sorti, par exemple). Le stock actuel est reconstitué en défaisant les mouvements de l\'historique datés après ce jour : entrées retirées, sorties remises, déplacements inversés. Rien n\'est modifié dans le plan. C\'est une <b>estimation à vérifier</b> : le calibre et le traitement d\'un palox remis ne sont connus que si le même lot est encore en stock avec un seul calibre, et une modification de palox ne peut pas être défaite.</p>' +
+      '<div class="btn-row" style="align-items:flex-end;margin-top:0"><label class="field" for="admStockDateIn">Stock à la fin du<input type="date" id="admStockDateIn" max="' + jourIso(new Date()) + '" value="' + esc(stockDate.date || jourIso(hier)) + '"></label>' +
+      '<button type="button" class="btn btn-copper btn-sm" id="admStockGo"' + (stockDate.enCours ? ' disabled' : '') + '>' + (stockDate.enCours ? 'Reconstitution…' : 'Reconstituer le stock') + '</button>' +
+      (r ? '<button type="button" class="btn btn-ghost btn-sm" id="admStockCsv">Exporter en Excel (.csv)</button>' : '') + '</div>';
+    if (stockDate.err) h += '<p class="msg err" role="alert" style="margin-top:10px">' + esc(stockDate.err) + '</p>';
+    if (r){
+      h += '<h3 style="margin:18px 0 6px;font-size:15px">Stock reconstitué à la fin du ' + esc(frJour(r.date)) + '</h3>' +
+        '<p class="sub" style="margin-bottom:10px">' + r.totalPalox + ' palox (' + kg(r.totalPoids) + ' kg connus), contre ' + r.paloxAujourdhui + ' aujourd\'hui. ' +
+        r.nbMouvements + ' mouvement' + (r.nbMouvements > 1 ? 's' : '') + ' défait' + (r.nbMouvements > 1 ? 's' : '') + ' : ' + r.nb.entree + ' entrée(s), ' + r.nb.sortie + ' sortie(s), ' + r.nb.deplacement + ' déplacement(s)' + (r.nb.modification ? ', ' + r.nb.modification + ' modification(s) signalée(s)' : '') + '.</p>';
+      var prods = Object.keys(r.parProduit).sort(function(a, b){ return a.localeCompare(b, 'fr'); });
+      if (prods.length) h += '<div class="table-scroll"><table class="data" style="min-width:0"><thead><tr><th>Produit (cellules achetées)</th><th>Palox</th><th>Poids (kg)</th></tr></thead><tbody>' +
+        prods.map(function(p){ var y = r.parProduit[p]; return '<tr><td>' + esc(p || '—') + '</td><td>' + y.palox + '</td><td>' + kg(y.poids) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+      h += '<div class="table-scroll" style="margin-top:12px"><table class="data"><thead><tr><th>Emplacement</th><th>Produit</th><th>Lot</th><th>Calibre</th><th>Palox</th><th>Poids (kg)</th><th>Remarque</th></tr></thead><tbody>' +
+        (r.lignes.length ? r.lignes.map(function(x){
+          var rem = [r.nonAchetee[x.label] ? 'non achetée' : '', x.remis ? x.remis + ' remis (sortis depuis)' : '', x.deplaces ? x.deplaces + ' remis à cet emplacement' : ''].filter(Boolean).join(', ');
+          return '<tr><td>' + esc(x.label) + '</td><td>' + esc(x.produit || '—') + '</td><td>' + esc(x.lot || '—') + '</td><td>' + esc(x.calibre || 'non connu') + '</td><td>' + x.palox + '</td><td>' + kg(x.poids) + '</td><td>' + esc(rem) + '</td></tr>'; }).join('')
+          : '<tr><td colspan="7">Aucun palox à cette date.</td></tr>') + '</tbody></table></div>';
+      if (r.notes.length) h += '<details style="margin-top:12px"><summary style="cursor:pointer;font-weight:600">' + r.notes.length + ' point' + (r.notes.length > 1 ? 's' : '') + ' à vérifier</summary><ul style="margin:8px 0 0;padding-left:18px;font-size:13px">' +
+        r.notes.map(function(n){ return '<li>' + esc(n) + '</li>'; }).join('') + '</ul></details>';
+    }
+    return h + '</div>';
+  }
+  function bindStockDate(v){
+    var go = v.querySelector('#admStockGo'), csv = v.querySelector('#admStockCsv'), inp = v.querySelector('#admStockDateIn');
+    if (inp) inp.addEventListener('change', function(){ stockDate.date = inp.value; });
+    if (go) go.addEventListener('click', async function(){
+      var d = inp.value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)){ stockDate.err = 'Choisissez une date.'; return draw(); }
+      if (d > jourIso(new Date())){ stockDate.err = 'La date ne peut pas être dans le futur.'; return draw(); }
+      if (!planDoc.exists || !planDoc.vue){ stockDate.err = 'Le plan n\'est pas encore chargé.'; return draw(); }
+      stockDate.date = d; stockDate.enCours = true; stockDate.err = ''; stockDate.res = null; draw();
+      try{ stockDate.res = await reconstituerStock(d); }
+      catch(e){ stockDate.err = 'Reconstitution impossible : ' + errTxt(e) + '.'; }
+      stockDate.enCours = false; draw();
+      var c = document.getElementById('admStockDate'); if (c) c.scrollIntoView({ block: 'start' });
+    });
+    if (csv) csv.addEventListener('click', function(){
+      var r = stockDate.res; if (!r) return;
+      var q = function(x){ x = x == null ? '' : String(x); return /[;"\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; };
+      var lignes = [['Emplacement', 'Produit', 'Lot', 'Calibre', 'Traitement', 'Palox', 'Poids total (kg)', 'Marchandise non achetée', 'Remarque'].join(';')];
+      r.lignes.forEach(function(x){
+        lignes.push([x.label, x.produit, x.lot, x.calibre || 'non connu', x.traitement === true ? 'Oui' : x.traitement === false ? 'Non' : 'non connu', x.palox,
+          x.poids == null ? '' : String(Math.round(x.poids * 10) / 10).replace('.', ','), r.nonAchetee[x.label] ? 'Oui' : 'Non',
+          [x.remis ? x.remis + ' remis (sortis depuis)' : '', x.deplaces ? x.deplaces + ' remis à cet emplacement' : ''].filter(Boolean).join(', ')].map(q).join(';'));
+      });
+      lignes.push(''); lignes.push(q('Stock reconstitué à la fin du ' + frJour(r.date) + ' à partir de l\'historique (estimation à vérifier), le ' + new Date().toLocaleDateString('fr-FR') + '.'));
+      r.notes.forEach(function(n){ lignes.push(q('À vérifier : ' + n)); });
+      telecharger('stock-au-' + r.date + '-reconstitue.csv', '﻿' + lignes.join('\r\n'), 'text/csv;charset=utf-8');
+    });
   }
   // ---------- Transfert de l'historique du plan vers planHistorique (un document par ligne) ----------
   // Même identifiant et même contenu que dans plan.html : un transfert relancé ne crée pas de doublon.
